@@ -1,13 +1,16 @@
+mod idle_copy;
+use idle_copy::copy_bidirectional_with_idle_timer;
 use std::io;
 use std::net::SocketAddr;
 use std::time::Duration;
 use tokio::net::{TcpSocket, TcpStream};
+use tokio::time::timeout;
 
-pub async fn start(
-    local_addr: SocketAddr,
-    upstream_addr: SocketAddr,
-    // TODO: narrow error type
-) -> io::Result<()> {
+const DIAL_TIMEOUT_SECS: u64 = 5;
+const IDLE_TIMEOUT_SECS: u64 = 300; // 5 minutes
+const MAX_CONN_LIFETIME_SECS: u64 = 1800; // 30 minutes
+
+pub async fn start(local_addr: SocketAddr, upstream_addr: SocketAddr) -> io::Result<()> {
     let socket = TcpSocket::new_v4()?;
     socket.set_reuseaddr(true)?;
     // bind
@@ -25,21 +28,57 @@ pub async fn start(
                 println!("Accepted new client connection: {:?}", addr);
 
                 tokio::spawn(async move {
-                    let mut upstream = match TcpStream::connect(&upstream_addr).await {
-                        Ok(upstream) => upstream,
-                        Err(e) => {
-                            eprintln!("Couldn't connect to upstream addr {upstream_addr:?}: {e}");
-                            return;
+                    // dial upstream
+                    match timeout(
+                        Duration::from_secs(DIAL_TIMEOUT_SECS),
+                        TcpStream::connect(&upstream_addr),
+                    )
+                    .await
+                    {
+                        Ok(res) => {
+                            let mut upstream = match res {
+                                Ok(up) => up,
+                                Err(e) => {
+                                    eprintln!(
+                                        "Couldn't connect to upstream addr {upstream_addr:?}: {e}"
+                                    );
+                                    return;
+                                }
+                            };
+
+                            // Dropping copy_bidirectional future on timeout drops both streams at task end,
+                            // which closes both sockets.
+                            match timeout(
+                                Duration::from_secs(MAX_CONN_LIFETIME_SECS),
+                                copy_bidirectional_with_idle_timer(
+                                    &mut client,
+                                    &mut upstream,
+                                    Some(Duration::from_secs(IDLE_TIMEOUT_SECS)),
+                                ),
+                            )
+                            .await
+                            {
+                                Ok(Ok((a, b))) => {
+                                    println!("wrote {a} bytes from {addr:?} to {upstream_addr:?}");
+                                    println!("wrote {b} bytes from {upstream_addr:?} to {addr:?}");
+                                }
+                                Ok(Err(e)) if e.kind() == io::ErrorKind::TimedOut => eprintln!(
+                                    "[timeout] idle timeout reached, observed no traffic between {addr:?} and {upstream_addr:?}: {e}"
+                                ),
+                                Ok(Err(e)) => eprintln!(
+                                    "Error while copying between {addr:?} and {upstream_addr:?}: {e}"
+                                ),
+                                Err(_) => eprintln!(
+                                    "[timeout] Max lifetime reached, closing {addr:?} <-> {upstream_addr:?}"
+                                ),
+                            }
                         }
-                    };
-                    match tokio::io::copy_bidirectional(&mut client, &mut upstream).await {
-                        Ok((a, b)) => {
-                            println!("wrote {a} bytes from {addr:?} to {upstream_addr:?}");
-                            println!("wrote {b} bytes from {upstream_addr:?} to {addr:?}");
+                        Err(_) => {
+                            // timeout hit
+                            eprintln!(
+                                "[timeout] Couldn't connect to upstream endpoint: {upstream_addr}"
+                            );
                         }
-                        Err(e) => eprintln!(
-                            "Error while copying between {addr:?} and {upstream_addr:?}: {e}"
-                        ),
                     }
                 });
             }
