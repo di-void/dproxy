@@ -1,4 +1,6 @@
 mod idle_copy;
+
+use crate::telemetry::ActiveConns;
 use idle_copy::copy_bidirectional_with_idle_timer;
 use std::io;
 use std::net::SocketAddr;
@@ -19,15 +21,18 @@ pub async fn start(local_addr: SocketAddr, upstream_addr: SocketAddr) -> io::Res
     // listen
     let listener = socket.listen(100)?; // max of 100 unaccepted tcp connections
     println!("Proxy is listening on: {:?}", listener.local_addr()?);
+    let conns = ActiveConns::default();
 
     // connection loop
     loop {
         match listener.accept().await {
             Ok(conn) => {
                 let (mut client, addr) = conn;
+                let guard = conns.enter();
                 println!("Accepted new client connection: {:?}", addr);
 
                 tokio::spawn(async move {
+                    let _guard = guard;
                     // dial upstream
                     match timeout(
                         Duration::from_secs(DIAL_TIMEOUT_SECS),
